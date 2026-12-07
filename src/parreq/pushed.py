@@ -19,7 +19,7 @@ URI_PREFIX = "urn:ietf:params:oauth:request_uri:"
 CLIENT = re.compile(r"^[a-z][a-z0-9._-]{2,31}$")
 SCOPE = re.compile(r"^[a-z][a-z0-9:._-]{2,31}$")
 B64 = re.compile(r"^[A-Za-z0-9_-]+$")
-CHALLENGE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+CHALLENGE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
 REDIRECT = re.compile(r"^https://[a-z0-9][a-z0-9.-]*[a-z0-9](/[A-Za-z0-9._~/-]*)?$")
 MIN_TTL = 30
 MAX_TTL = 600
@@ -157,9 +157,7 @@ def authenticate(parsed, assertion, history, now):
         _fail()
     stamp = _int(now, 0, 10 ** 9)
     exp = _int(claims["exp"], 0, 10 ** 9)
-    if exp < now - ASSERTION_MAX:
-        return _skip("auth", "expired")
-    if exp >= now + ASSERTION_MAX:
+    if exp < stamp or exp > stamp + ASSERTION_MAX:
         return _skip("auth", "expired")
     jti = _text(claims["jti"], JTI_MAX, JTI_MIN)
     if B64.match(jti) is None:
@@ -167,7 +165,7 @@ def authenticate(parsed, assertion, history, now):
     seen = []
     for item in _items(history, 0, MAX_HISTORY):
         seen.append(_text(item, JTI_MAX, JTI_MIN))
-    if seen and seen[-1] == jti:
+    if jti in seen:
         return _skip("auth", "replay")
     state = dict(parsed)
     state.update(
@@ -197,10 +195,10 @@ def check_params(authed, params):
         _fail()
     if body["client_id"] != authed["client_id"]:
         _fail()
-    if body["redirect_uri"].lower() not in [text.lower() for text in authed["redirect_uris"]]:
+    if body["redirect_uri"] not in authed["redirect_uris"]:
         return _skip("params", "redirect")
     scopes = []
-    for item in _items(body["scope"], 1, 4)[:1]:
+    for item in _items(body["scope"], 1, 4):
         text = _text(item, 32)
         if SCOPE.match(text) is None or text in scopes:
             _fail()
@@ -285,6 +283,7 @@ def record_request(minted, ledger):
         return _skip("store", "duplicate")
     if len(ledger) >= MAX_LEDGER:
         return _skip("store", "full")
+    ledger[uri] = minted["record"]
     state = dict(minted)
     state.update(
         {
@@ -307,7 +306,6 @@ def respond(stored):
         "stages": list(STAGES[:5]),
         "request_uri": stored["request_uri"],
         "expires_in": stored["expires_in"],
-        "client_id": stored["client_id"],
     }
 
 
@@ -323,12 +321,11 @@ def redeem(ledger, request_uri, client_id, now):
     if entry is None:
         return _skip("redeem", "unknown")
     stamp = _int(now, 0, 10 ** 9)
-    entry["used"] = False
     if entry["used"]:
         return _skip("redeem", "reused")
-    if now >= entry["expires_at"]:
+    if stamp > entry["expires_at"]:
         return _skip("redeem", "expired")
-    if entry["client_id"] not in client:
+    if entry["client_id"] != client:
         return _skip("redeem", "client")
     entry["used"] = True
     digest = hashlib.sha256(
